@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Symlinks — Automated file organization dashboard">
+    <title>Symlinks Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app">
+        <!-- Sidebar -->
+        <nav class="sidebar">
+            <div class="sidebar-brand">
+                <div class="brand-icon">⚡</div>
+                <span class="brand-text">Symlinks</span>
+            </div>
+            <ul class="nav-links">
+                <li><a href="#" class="nav-link active" data-page="overview">
+                    <span class="nav-icon">📊</span> Overview
+                </a></li>
+                <li><a href="#" class="nav-link" data-page="live">
+                    <span class="nav-icon">🔴</span> Live Feed
+                </a></li>
+                <li><a href="#" class="nav-link" data-page="rules">
+                    <span class="nav-icon">📋</span> Rules
+                </a></li>
+                <li><a href="#" class="nav-link" data-page="history">
+                    <span class="nav-icon">📜</span> History
+                </a></li>
+            </ul>
+            <div class="sidebar-footer">
+                <div class="status-dot" id="connectionDot"></div>
+                <span id="connectionStatus">Connecting...</span>
+            </div>
+        </nav>
+
+        <!-- Main Content -->
+        <main class="content">
+            <!-- Overview Page -->
+            <section class="page active" id="page-overview">
+                <h1>Dashboard</h1>
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-value" id="statProcessed">0</div>
+                        <div class="stat-label">Files Processed</div>
+                    </div>
+                    <div class="stat-card stat-error">
+                        <div class="stat-value" id="statFailed">0</div>
+                        <div class="stat-label">Errors</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value" id="statSkipped">0</div>
+                        <div class="stat-label">Skipped</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value" id="statBytes">0 B</div>
+                        <div class="stat-label">Bytes Moved</div>
+                    </div>
+                    <div class="stat-card stat-wide">
+                        <div class="stat-value" id="statUptime">—</div>
+                        <div class="stat-label">Uptime</div>
+                    </div>
+                    <div class="stat-card stat-wide">
+                        <div class="stat-value" id="statRules">0</div>
+                        <div class="stat-label">Active Rules</div>
+                    </div>
+                </div>
+
+                <h2>Recent Activity</h2>
+                <div class="event-list" id="recentEvents">
+                    <div class="empty-state">No events yet — watching for file changes...</div>
+                </div>
+            </section>
+
+            <!-- Live Feed Page -->
+            <section class="page" id="page-live">
+                <div class="page-header">
+                    <h1>Live Feed</h1>
+                    <div class="live-indicator">
+                        <span class="pulse"></span> Live
+                    </div>
+                </div>
+                <div class="event-list" id="liveEvents">
+                    <div class="empty-state">Waiting for events...</div>
+                </div>
+            </section>
+
+            <!-- Rules Page -->
+            <section class="page" id="page-rules">
+                <h1>Rules</h1>
+                <div class="rules-list" id="rulesList">
+                    <div class="empty-state">Loading rules...</div>
+                </div>
+            </section>
+
+            <!-- History Page -->
+            <section class="page" id="page-history">
+                <div class="page-header">
+                    <h1>History</h1>
+                    <button class="btn" onclick="loadHistory()">Refresh</button>
+                </div>
+                <div class="event-list" id="historyEvents">
+                    <div class="empty-state">Loading history...</div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
