@@ -1,0 +1,24 @@
+module symlinks
+
+go 1.25.1
+
+require github.com/fsnotify/fsnotify v1.9.0
+
+require (
+	github.com/go-toast/toast v0.0.0-20190211030409-01e6764cf0a4
+	golang.org/x/sys v0.47.0
+	modernc.org/sqlite v1.57.0
+	nhooyr.io/websocket v1.8.17
+)
+
+require (
+	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/google/uuid v1.6.0 // indirect
+	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/ncruces/go-strftime v1.0.0 // indirect
+	github.com/nu7hatch/gouuid v0.0.0-20131221200532-179d4d0c4d8d // indirect
+	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	modernc.org/libc v1.74.4 // indirect
+	modernc.org/mathutil v1.7.1 // indirect
+	modernc.org/memory v1.11.0 // indirect
+)
