@@ -86,9 +86,11 @@ func collect(t *testing.T, w *Watcher, want int) map[string]int {
 	}
 }
 
-// No scanner is involved here, so an event lost to a reload stays lost.
+// No scanner is involved here, so an event lost to a reload stays lost. The
+// files are moved in complete, which causes one event each. Writing them there
+// causes several, and on a busy machine those can be a cooldown apart.
 func TestReloadDropsNoEvents(t *testing.T) {
-	src, other := t.TempDir(), t.TempDir()
+	src, other, outside := t.TempDir(), t.TempDir(), t.TempDir()
 	rule := models.Rule{Source: src, Destination: "out"}
 	w := newWatcher(t, 100, rule)
 	start(t, w)
@@ -98,7 +100,11 @@ func TestReloadDropsNoEvents(t *testing.T) {
 	go func() {
 		defer close(written)
 		for i := range files {
-			touch(t, src, fmt.Sprintf("%d.txt", i))
+			name := fmt.Sprintf("%d.txt", i)
+			touch(t, outside, name)
+			if err := os.Rename(filepath.Join(outside, name), filepath.Join(src, name)); err != nil {
+				t.Error(err)
+			}
 		}
 	}()
 	reloads := make(chan int)
