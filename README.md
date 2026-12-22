@@ -56,7 +56,7 @@ cd backend
 go build -o symlinks.exe ./cmd/symlinks
 ```
 
-*(This compiles everything—including the frontend dashboard and the SQLite database driver—into an 18 MB standalone `symlinks.exe`.)*
+*(This compiles everything—including the frontend dashboard and the SQLite database driver—into a 19 MB standalone `symlinks.exe`. The [released](https://github.com/chinmay091/Symlinks/releases) one is 13 MB, as it leaves out debug information.)*
 
 ### 2. Configure Rules
 

@@ -78,4 +78,7 @@ go test ./cmd/symlinks -run TestMeasure -measure -files 10000 -rounds 3 -v -time
 
 ## Binary size
 
-Not measured yet. It will be taken from the first tagged release that CI builds.
+| Build | Size |
+|---|---|
+| [v1.0.0](https://github.com/chinmay091/Symlinks/releases/tag/v1.0.0), built by CI at commit `6e6d3e9` with `-trimpath -ldflags "-s -w"`, which leaves out debug information | 13,094,400 bytes (13.1 MB) |
+| The same commit with the README's `go build` command, built on the machine above | 19,149,312 bytes (19.1 MB) |
