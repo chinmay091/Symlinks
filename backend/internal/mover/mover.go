@@ -174,10 +174,19 @@ func copyToTemp(in *os.File, tmpPath string) (*MoveResult, error) {
 
 // Recover cleans up after copies that a crash interrupted. A move whose
 // destination already holds the verified content is finished by deleting the
-// source. In every other case the source is still complete, so the partial
-// file is removed and the next scan starts the file again.
+// source. Otherwise, if the source is still there, it is complete, so the
+// partial file is removed and the next scan starts the file again.
 func Recover(j Journal, logger *log.Logger) {
 	for _, op := range j.Pending() {
+		// After a power cut the source can be gone without the rename having
+		// reached the other drive. The temp file is then the only copy.
+		if _, err := os.Stat(op.Source); op.Move && errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(op.Temp); err == nil {
+				logger.Printf("RECOVER: '%s' is gone, keeping its copy '%s'", op.Source, op.Temp)
+			}
+			j.End(op.Source)
+			continue
+		}
 		os.Remove(op.Temp)
 		if op.Move && sameContent(op.Source, op.Dest) {
 			if err := os.Remove(op.Source); err != nil {
