@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: go test -race -count=1 -timeout 10m ./...
+        env:
+          CGO_ENABLED: 1
+      - run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o symlinks.exe ./cmd/symlinks
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          size=$(stat -c %s symlinks.exe)
+          sha256sum symlinks.exe > symlinks.exe.sha256
+          gh release create "$GITHUB_REF_NAME" symlinks.exe symlinks.exe.sha256 \
+            --title "$GITHUB_REF_NAME" --generate-notes --notes "symlinks.exe is $size bytes."
