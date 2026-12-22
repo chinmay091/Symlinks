@@ -86,6 +86,13 @@ func startDaemon(t *testing.T, base string, dryRun bool) (stop func()) {
 		}, logger)
 	}()
 
+	t.Cleanup(func() { // after stop, as cleanups run last to first
+		if t.Failed() {
+			log := output.buf.String()
+			t.Logf("daemon log (end):\n%s", log[max(0, len(log)-4000):])
+		}
+	})
+
 	var once sync.Once
 	stop = func() {
 		once.Do(func() {
@@ -94,10 +101,6 @@ func startDaemon(t *testing.T, base string, dryRun bool) (stop func()) {
 			case <-stopped:
 			case <-time.After(15 * time.Second):
 				t.Error("daemon did not shut down")
-			}
-			if t.Failed() {
-				log := output.buf.String()
-				t.Logf("daemon log (end):\n%s", log[max(0, len(log)-4000):])
 			}
 		})
 	}
@@ -367,13 +370,12 @@ func TestReloadWhileFilesArrive(t *testing.T) {
 				}
 			}
 
-			deadline := time.Now().Add(30 * time.Second)
-			for {
-				if entries, _ := os.ReadDir(dst); len(entries) >= files {
-					break
-				}
-				if time.Now().After(deadline) {
-					break
+			// How fast files arrive depends on the machine, so only give up
+			// when they stop arriving
+			arrived, progress := 0, time.Now()
+			for arrived < files && time.Since(progress) < 20*time.Second {
+				if entries, _ := os.ReadDir(dst); len(entries) > arrived {
+					arrived, progress = len(entries), time.Now()
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
@@ -388,7 +390,8 @@ func TestReloadWhileFilesArrive(t *testing.T) {
 				}
 			}
 			entries, _ := os.ReadDir(dst)
-			t.Logf("%d files, %d rule changes: %d handled, %d in destination", files, reloads, len(handled), len(entries))
+			left, _ := os.ReadDir(src)
+			t.Logf("%d files, %d rule changes: %d handled, %d in destination, %d in source", files, reloads, len(handled), len(entries), len(left))
 			if len(handled) != files || len(entries) != files {
 				t.Errorf("want %d", files)
 			}
