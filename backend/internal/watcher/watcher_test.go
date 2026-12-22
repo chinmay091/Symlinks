@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -135,7 +136,7 @@ func TestReloadChangesWatchedFolders(t *testing.T) {
 	}
 }
 
-// The watcher is never started, as if Windows dropped every notification.
+// The watcher watches no folder, as if Windows dropped every notification.
 func TestScannerFindsMissedFiles(t *testing.T) {
 	src := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(src, "sub", "deeper"), 0o755); err != nil {
@@ -147,7 +148,9 @@ func TestScannerFindsMissedFiles(t *testing.T) {
 	for _, recursive := range []bool{false, true} {
 		t.Run(fmt.Sprintf("recursive=%v", recursive), func(t *testing.T) {
 			ruleList := []models.Rule{{Source: src, Destination: "out", Recursive: recursive}}
-			w := newWatcher(t, 100, ruleList...)
+			w := newWatcher(t, 100)
+			start(t, w)
+			w.rules.Store(&ruleList)         // without setting up watches
 			offered := make(map[string]bool) // stands in for the ledger
 			s := NewScanner(func() []models.Rule { return ruleList }, func(path string, _ fs.FileInfo) {
 				if !offered[path] {
@@ -223,6 +226,37 @@ func TestStopWhileEventsAreWaiting(t *testing.T) {
 	time.Sleep(5 * cooldown)
 	stop() // used to panic: send on closed channel
 	for range w.Events() {
+	}
+}
+
+// A big folder must not cost a goroutine per file, nor more with every scan.
+func TestManyWaitingFilesStayCheap(t *testing.T) {
+	src := t.TempDir()
+	ruleList := []models.Rule{{Source: src, Destination: "out"}}
+	const files = 2000
+	paths := make([]string, files)
+	for i := range paths {
+		paths[i] = filepath.Join(src, fmt.Sprintf("%d.txt", i))
+		touch(t, paths[i])
+	}
+	w := newWatcher(t, 1)
+	start(t, w)
+	w.rules.Store(&ruleList)
+
+	before := runtime.NumGoroutine()
+	for range 20 { // scans, while nobody takes the events
+		for _, path := range paths {
+			w.Submit(path)
+		}
+		time.Sleep(2 * cooldown)
+	}
+	if grown := runtime.NumGoroutine() - before; grown > 50 {
+		t.Errorf("%d more goroutines while %d files wait", grown, files)
+	}
+	for name, n := range collect(t, w, files) {
+		if n > 2 { // one may already have left the queue for the pipeline
+			t.Errorf("%s was dispatched %d times", name, n)
+		}
 	}
 }
 

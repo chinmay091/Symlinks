@@ -24,16 +24,23 @@ type Watcher struct {
 	fsw       *fsnotify.Watcher
 	debouncer *Debouncer
 	events    chan models.FileEvent
-	done      chan struct{} // closed on shutdown, releases blocked sends
+	done      chan struct{} // closed on shutdown, releases a blocked send
 	logger    *log.Logger
 
 	rules atomic.Pointer[[]models.Rule]
 
-	// watchMu guards watched and calls to fsw.Add. Those wait for fsnotify,
-	// which in turn waits for Start's loop to take its events, so the loop
-	// must never wait for watchMu itself.
+	// Files that have settled and wait for room in the pipeline. There can
+	// be very many, so each is only a path, and is in here only once.
+	queueMu sync.Mutex
+	queue   []string
+	queued  map[string]bool
+	wake    chan struct{} // signals that queue is not empty
+
+	// watchMu serializes calls to fsw.Add. Those wait for fsnotify, which in
+	// turn waits for Start's loop to take its events, so the loop must never
+	// wait for watchMu itself.
 	watchMu sync.Mutex
-	watched map[string]bool // by lower-case path
+	watched sync.Map // lower-case path → true, for every watched folder
 
 	// Ignore lists files that must never be touched, whatever the rules say.
 	// Must be set before Start.
@@ -60,7 +67,8 @@ func New(ruleList []models.Rule, cooldown time.Duration, bufferSize int, logger 
 	w := &Watcher{
 		fsw:       fsw,
 		debouncer: NewDebouncer(cooldown),
-		watched:   make(map[string]bool),
+		queued:    make(map[string]bool),
+		wake:      make(chan struct{}, 1),
 		events:    make(chan models.FileEvent, bufferSize),
 		done:      make(chan struct{}),
 		logger:    logger,
@@ -112,14 +120,14 @@ func (w *Watcher) updateWatches() {
 // watchMu.
 func (w *Watcher) watch(path string) {
 	key := strings.ToLower(path)
-	if w.watched[key] {
+	if _, found := w.watched.LoadOrStore(key, true); found {
 		return
 	}
 	if err := w.fsw.Add(path); err != nil {
+		w.watched.Delete(key)
 		w.logger.Printf("ERROR: failed to watch '%s': %v", path, err)
 		return
 	}
-	w.watched[key] = true
 	w.logger.Printf("watching directory: '%s'", path)
 }
 
@@ -129,9 +137,16 @@ func (w *Watcher) watch(path string) {
 func (w *Watcher) Start(ctx context.Context) {
 	go w.updateWatches()
 
+	dispatched := make(chan struct{})
+	go func() {
+		defer close(dispatched)
+		w.dispatchQueue()
+	}()
+
 	defer func() {
 		close(w.done)
 		w.debouncer.CancelAll()
+		<-dispatched
 		close(w.events) // nothing can send any more
 		w.fsw.Close()
 		w.logger.Println("watcher stopped")
@@ -144,7 +159,8 @@ func (w *Watcher) Start(ctx context.Context) {
 				return
 			}
 			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
-				go w.forget(event.Name)
+				// If it was a watched directory, fsnotify has dropped it
+				w.watched.Delete(strings.ToLower(event.Name))
 			}
 			if event.Has(fsnotify.Create) {
 				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
@@ -169,14 +185,6 @@ func (w *Watcher) Start(ctx context.Context) {
 	}
 }
 
-// forget notes that a path is gone. If it was a watched directory, fsnotify
-// has dropped it already.
-func (w *Watcher) forget(path string) {
-	w.watchMu.Lock()
-	defer w.watchMu.Unlock()
-	delete(w.watched, strings.ToLower(path))
-}
-
 // addSubdirectory watches a directory created inside a recursive rule's
 // source, along with anything that was put in it before the watch began.
 func (w *Watcher) addSubdirectory(dir string) {
@@ -199,9 +207,12 @@ func (w *Watcher) addSubdirectory(dir string) {
 }
 
 // Submit offers a file found by other means than a filesystem event. Files
-// that are already waiting out their cooldown are left to it.
+// that are already waiting, for their cooldown or in the queue, are left to it.
 func (w *Watcher) Submit(path string) {
-	if !w.debouncer.Pending(path) {
+	w.queueMu.Lock()
+	queued := w.queued[path]
+	w.queueMu.Unlock()
+	if !queued && !w.debouncer.Pending(path) {
 		w.handle(path)
 	}
 }
@@ -214,7 +225,54 @@ func (w *Watcher) handle(path string) {
 		}
 	}
 	if rules.Covered(path, *w.rules.Load()) {
-		w.debouncer.Debounce(path, func() { w.dispatch(path) })
+		w.debouncer.Debounce(path, func() { w.enqueue(path) })
+	}
+}
+
+// enqueue adds a settled file to the queue unless it is in there already.
+func (w *Watcher) enqueue(path string) {
+	w.queueMu.Lock()
+	defer w.queueMu.Unlock()
+	if w.queued[path] {
+		return
+	}
+	w.queued[path] = true
+	w.queue = append(w.queue, path)
+	select {
+	case w.wake <- struct{}{}:
+	default: // already signalled
+	}
+}
+
+// dequeue returns the file that has waited longest, if there is one.
+func (w *Watcher) dequeue() (path string, ok bool) {
+	w.queueMu.Lock()
+	defer w.queueMu.Unlock()
+	if len(w.queue) == 0 {
+		return "", false
+	}
+	path = w.queue[0]
+	w.queue = w.queue[1:]
+	delete(w.queued, path)
+	return path, true
+}
+
+// dispatchQueue dispatches queued files one by one until shutdown.
+func (w *Watcher) dispatchQueue() {
+	for {
+		select {
+		case <-w.wake:
+		case <-w.done:
+			return
+		}
+		for path, ok := w.dequeue(); ok; path, ok = w.dequeue() {
+			w.dispatch(path)
+			select {
+			case <-w.done:
+				return
+			default:
+			}
+		}
 	}
 }
 
