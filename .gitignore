@@ -5,6 +5,9 @@
 /backend/symlinks.exe
 # Ignore the audit log database it creates
 /backend/symlinks.db*
+# Left behind only if a test is killed
+/backend/cmd/symlinks/measure-*/
+/backend/internal/mover/crossdrive-*/
 
 # Node.js / Vite / Electron UI
 # Ignore dependencies, build/package output, and cache directories
