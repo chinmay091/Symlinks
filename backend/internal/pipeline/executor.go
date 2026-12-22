@@ -66,16 +66,13 @@ func (e *Executor) execute(event models.FileEvent) (models.Result, bool) {
 	}
 
 	// Check before the first action, so that a chain doesn't stop half-way
-	src, err := mover.OpenSource(event.SourcePath, event.Rule.RemovesSource())
-	if err == nil {
-		src.Close()
-	}
+	busy := mover.Busy(event.SourcePath, event.Rule.RemovesSource())
 	var result models.Result
-	if !errors.Is(err, mover.ErrBusy) {
+	if !busy {
 		result = e.runActions(event)
-		err = result.Error
+		busy = errors.Is(result.Error, mover.ErrBusy)
 	}
-	if errors.Is(err, mover.ErrBusy) {
+	if busy {
 		e.logger.Printf("WAIT: '%s' is in use, will try again", event.FileName)
 		return models.Result{}, false
 	}

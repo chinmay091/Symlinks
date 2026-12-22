@@ -7,7 +7,7 @@ The entire application compiles into a single, zero-dependency executable (`syml
 ## Features
 
 - **Rich Rule Engine**: Route files based on extensions, glob patterns, regex, minimum/maximum size, or file age.
-- **Concurrent Processing Pipeline**: A 4-stage channel-based architecture (Match → Transform → Execute → Notify) ensures maximum throughput.
+- **Concurrent Processing Pipeline**: A 4-stage channel-based architecture (Match → Transform → Execute → Notify) that moves 10,000 files on one drive 1.7× as fast as a single loop doing the same work ([benchmarks](BENCHMARKS.md)).
 - **Cross-Filesystem Integrity**: Fast-path atomic renaming on the same filesystem, with a fallback to `copy + SHA-256 verify + delete` for cross-drive moves.
 - **Conflict Resolution**: Define how to handle destination collisions (`rename` to auto-suffix, which is the default, `overwrite`, `skip`, or `keep_newest`).
 - **Windows Service Integration**: Natively runs as a background Windows Service (`install`, `start`, `stop`, `status`).

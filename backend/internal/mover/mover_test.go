@@ -205,8 +205,13 @@ func TestRecoverNeverDeletesTheOnlyCopy(t *testing.T) {
 	write(t, path("copied"), "x")
 	write(t, path("copied.out"), "x")
 	ledger.Begin(models.PendingOp{Source: path("copied"), Dest: path("copied.out"), Temp: path("t3"), Move: false})
+	write(t, path("t4"), "x") // the source is gone and the rename was lost
+	ledger.Begin(models.PendingOp{Source: path("gone"), Dest: path("gone.out"), Temp: path("t4"), Move: true})
 
 	Recover(ledger, quiet)
+	if read(path("t4")) != "x" {
+		t.Error("the only copy was deleted")
+	}
 	for _, name := range []string{"changed", "missing", "copied"} {
 		if read(path(name)) == "(none)" {
 			t.Errorf("source %q was deleted", name)
