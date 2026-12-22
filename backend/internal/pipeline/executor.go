@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 
 	"symlinks/internal/models"
 	"symlinks/internal/mover"
+	"symlinks/internal/store"
 )
 
 // Executor is the third pipeline stage. It performs the actual file
@@ -20,14 +22,16 @@ import (
 type Executor struct {
 	in     <-chan models.FileEvent
 	out    chan models.Result
+	ledger *store.Ledger
 	logger *log.Logger
 }
 
 // NewExecutor creates an Executor reading from in.
-func NewExecutor(in <-chan models.FileEvent, bufSize int, logger *log.Logger) *Executor {
+func NewExecutor(in <-chan models.FileEvent, bufSize int, ledger *store.Ledger, logger *log.Logger) *Executor {
 	return &Executor{
 		in:     in,
 		out:    make(chan models.Result, bufSize),
+		ledger: ledger,
 		logger: logger,
 	}
 }
@@ -42,30 +46,63 @@ func (e *Executor) Run() {
 	defer close(e.out)
 
 	for event := range e.in {
-		result := e.execute(event)
-		e.out <- result
+		if result, ok := e.execute(event); ok {
+			e.out <- result
+		}
 	}
 }
 
-// execute performs the file operation chain for a single event.
-func (e *Executor) execute(event models.FileEvent) models.Result {
-	start := time.Now()
-
-	// Verify source still exists
-	if _, err := os.Stat(event.SourcePath); os.IsNotExist(err) {
-		return models.Result{
-			Event:  event,
-			Method: "skip",
-			Error:  fmt.Errorf("source no longer exists"),
-		}
+// execute processes a single event. It returns false if there was nothing to
+// do (the file is gone or was already handled) or the file is in use, in
+// which case the scanner offers it again on its next pass.
+func (e *Executor) execute(event models.FileEvent) (models.Result, bool) {
+	info, err := os.Stat(event.SourcePath)
+	if err != nil {
+		e.logger.Printf("GONE: '%s' is no longer there", event.FileName)
+		return models.Result{}, false
+	}
+	if e.ledger.Handled(event.SourcePath, event.Rule, info) {
+		return models.Result{}, false
 	}
 
+	// Check before the first action, so that a chain doesn't stop half-way
+	src, err := mover.OpenSource(event.SourcePath, event.Rule.RemovesSource())
+	if err == nil {
+		src.Close()
+	}
+	var result models.Result
+	if !errors.Is(err, mover.ErrBusy) {
+		result = e.runActions(event)
+		err = result.Error
+	}
+	if errors.Is(err, mover.ErrBusy) {
+		e.logger.Printf("WAIT: '%s' is in use, will try again", event.FileName)
+		return models.Result{}, false
+	}
+
+	copied := result.Success && result.Method == "copy"
+	if copied || !result.Success || result.Method == "skip" || result.Method == "dry_run" {
+		e.ledger.MarkHandled(event.SourcePath, event.Rule, info, copied)
+	}
+	return result, true
+}
+
+// runActions performs the file operation chain for a single event.
+func (e *Executor) runActions(event models.FileEvent) models.Result {
+	start := time.Now()
 	actions := event.Rule.EffectiveActions()
 
 	var lastResult models.Result
 	executed := false
 
 	for _, action := range actions {
+		event := event
+		if action.Destination != "" {
+			event.DestPath = filepath.Join(action.Destination, event.FileName)
+		} else if event.Rule.Destination != "" {
+			event.DestPath = filepath.Join(event.Rule.Destination, event.FileName)
+		}
+
 		switch action.Type {
 		case models.ActionRename:
 			// Rename is handled by the transformer (path update only).
@@ -101,12 +138,13 @@ func (e *Executor) execute(event models.FileEvent) models.Result {
 
 // executeMove moves the file, handling conflicts and dry-run.
 func (e *Executor) executeMove(event models.FileEvent, start time.Time) models.Result {
-	destPath, conflict, err := e.resolveConflict(event)
+	destPath, conflict, skip, err := e.resolveConflict(event)
 	if err != nil {
 		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
 	}
-	if conflict == "skipped" {
-		e.logger.Printf("SKIP: '%s' — destination exists, conflict=skip", event.FileName)
+	event.DestPath = destPath
+	if skip {
+		e.logger.Printf("SKIP: '%s' — destination exists, %s", event.FileName, conflict)
 		return models.Result{
 			Event: event, Success: true, Method: "skip",
 			Conflict: conflict, Duration: time.Since(start),
@@ -121,7 +159,10 @@ func (e *Executor) executeMove(event models.FileEvent, start time.Time) models.R
 		}
 	}
 
-	result, err := mover.Move(event.SourcePath, destPath)
+	result, err := mover.Move(event.SourcePath, destPath, e.ledger)
+	if errors.Is(err, mover.ErrBusy) {
+		return models.Result{Event: event, Error: err}
+	}
 	if err != nil {
 		e.logger.Printf("ERROR: move '%s': %v", event.FileName, err)
 		return models.Result{
@@ -143,11 +184,12 @@ func (e *Executor) executeMove(event models.FileEvent, start time.Time) models.R
 
 // executeCopy copies the file without deleting the source.
 func (e *Executor) executeCopy(event models.FileEvent, start time.Time) models.Result {
-	destPath, conflict, err := e.resolveConflict(event)
+	destPath, conflict, skip, err := e.resolveConflict(event)
 	if err != nil {
 		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
 	}
-	if conflict == "skipped" {
+	event.DestPath = destPath
+	if skip {
 		return models.Result{
 			Event: event, Success: true, Method: "skip",
 			Conflict: conflict, Duration: time.Since(start),
@@ -162,130 +204,151 @@ func (e *Executor) executeCopy(event models.FileEvent, start time.Time) models.R
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
-	}
-
-	src, err := os.Open(event.SourcePath)
+	result, err := mover.Copy(event.SourcePath, destPath, e.ledger)
 	if err != nil {
 		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
 	}
-	defer src.Close()
 
-	dst, err := os.Create(destPath)
-	if err != nil {
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
-	}
-	defer dst.Close()
-
-	n, err := io.Copy(dst, src)
-	if err != nil {
-		os.Remove(destPath)
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
-	}
-
-	e.logger.Printf("COPIED: '%s' -> '%s' [%d bytes]", event.FileName, destPath, n)
+	e.logger.Printf("COPIED: '%s' -> '%s' [%d bytes]", event.FileName, destPath, result.BytesCopied)
 	return models.Result{
-		Event: event, Success: true, Method: "copy",
-		BytesMoved: n, Action: models.ActionCopy,
+		Event: event, Success: true, Method: result.Method,
+		SourceHash: result.SourceHash, DestHash: result.DestHash,
+		BytesMoved: result.BytesCopied, Action: models.ActionCopy,
 		Conflict: conflict, Duration: time.Since(start),
 	}
 }
 
 // executeCompress compresses the file using gzip.
 func (e *Executor) executeCompress(event models.FileEvent, action models.ActionConfig, start time.Time) models.Result {
-	gzPath := event.SourcePath + ".gz"
-	dest := action.Destination
-	if dest != "" {
-		gzPath = filepath.Join(dest, event.FileName+".gz")
+	event.DestPath = event.SourcePath + ".gz"
+	if action.Destination != "" {
+		event.DestPath = filepath.Join(action.Destination, event.FileName+".gz")
+	}
+
+	gzPath, conflict, skip, err := e.resolveConflict(event)
+	if err != nil {
+		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
+	}
+	event.DestPath = gzPath
+	if skip {
+		e.logger.Printf("SKIP: '%s' — destination exists, %s", event.FileName, conflict)
+		return models.Result{
+			Event: event, Success: true, Method: "skip",
+			Conflict: conflict, Duration: time.Since(start),
+		}
 	}
 
 	if event.DryRun {
 		e.logger.Printf("DRY-RUN: would compress '%s' -> '%s'", event.SourcePath, gzPath)
 		return models.Result{
 			Event: event, Success: true, Method: "dry_run",
-			Action: models.ActionCompress, Duration: time.Since(start),
+			Action: models.ActionCompress, Conflict: conflict, Duration: time.Since(start),
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(gzPath), 0o755); err != nil {
+	n, err := e.compress(event.SourcePath, gzPath)
+	if err != nil {
 		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
 	}
 
-	src, err := os.Open(event.SourcePath)
+	e.logger.Printf("COMPRESSED: '%s' -> '%s' [%d bytes]", event.FileName, gzPath, n)
+	return models.Result{
+		Event: event, Success: true, Method: "compress_gzip",
+		BytesMoved: n, Action: models.ActionCompress,
+		Conflict: conflict, Duration: time.Since(start),
+	}
+}
+
+// compress writes srcPath to gzPath and deletes it once the archive is
+// complete and on disk. Like a copy, it goes through a temp file so that
+// gzPath never holds a partial archive.
+func (e *Executor) compress(srcPath, gzPath string) (int64, error) {
+	if err := os.MkdirAll(filepath.Dir(gzPath), 0o755); err != nil {
+		return 0, err
+	}
+	src, err := mover.OpenSource(srcPath, true)
 	if err != nil {
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
+		return 0, err
 	}
 	defer src.Close()
 
-	dst, err := os.Create(gzPath)
+	tmpPath := gzPath + models.TempSuffix
+	e.ledger.Begin(models.PendingOp{Source: srcPath, Dest: gzPath, Temp: tmpPath})
+	defer e.ledger.End(srcPath)
+
+	n, err := writeGzip(src, tmpPath)
+	if err == nil {
+		err = os.Rename(tmpPath, gzPath)
+	}
 	if err != nil {
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
+		os.Remove(tmpPath)
+		return 0, err
+	}
+
+	// Delete original after successful compression
+	return n, os.Remove(srcPath)
+}
+
+func writeGzip(src io.Reader, path string) (int64, error) {
+	dst, err := os.Create(path)
+	if err != nil {
+		return 0, err
 	}
 	defer dst.Close()
 
 	gz := gzip.NewWriter(dst)
 	n, err := io.Copy(gz, src)
 	if err != nil {
-		gz.Close()
-		os.Remove(gzPath)
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
+		return 0, err
 	}
 	if err := gz.Close(); err != nil {
-		os.Remove(gzPath)
-		return models.Result{Event: event, Error: err, Duration: time.Since(start)}
+		return 0, err
 	}
-
-	// Delete original after successful compression
-	src.Close()
-	os.Remove(event.SourcePath)
-
-	e.logger.Printf("COMPRESSED: '%s' -> '%s' [%d bytes]", event.FileName, gzPath, n)
-	return models.Result{
-		Event: event, Success: true, Method: "compress_gzip",
-		BytesMoved: n, Action: models.ActionCompress,
-		Duration: time.Since(start),
+	if err := dst.Sync(); err != nil {
+		return 0, err
 	}
+	return n, dst.Close()
 }
 
 // resolveConflict checks if the destination exists and applies the conflict policy.
-// Returns the (possibly modified) destination path, conflict description, and error.
-func (e *Executor) resolveConflict(event models.FileEvent) (string, string, error) {
+// Returns the (possibly modified) destination path, a description of the conflict,
+// and whether to leave the source where it is.
+func (e *Executor) resolveConflict(event models.FileEvent) (string, string, bool, error) {
 	destPath := event.DestPath
 	policy := event.Rule.EffectiveConflictPolicy()
 
 	info, err := os.Stat(destPath)
 	if os.IsNotExist(err) {
-		return destPath, "", nil // no conflict
+		return destPath, "", false, nil // no conflict
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("checking destination: %w", err)
+		return "", "", false, fmt.Errorf("checking destination: %w", err)
 	}
 
 	switch policy {
 	case models.ConflictSkip:
-		return destPath, "skipped", nil
+		return destPath, "skipped", true, nil
 
 	case models.ConflictOverwrite:
-		return destPath, "overwritten", nil
+		return destPath, "overwritten", false, nil
 
 	case models.ConflictRename:
 		newPath := findAvailableName(destPath)
-		return newPath, fmt.Sprintf("renamed to %s", filepath.Base(newPath)), nil
+		return newPath, fmt.Sprintf("renamed to %s", filepath.Base(newPath)), false, nil
 
 	case models.ConflictKeepNewest:
 		srcInfo, err := os.Stat(event.SourcePath)
 		if err != nil {
-			return "", "", fmt.Errorf("stat source for age comparison: %w", err)
+			return "", "", false, fmt.Errorf("stat source for age comparison: %w", err)
 		}
 		if info.ModTime().After(srcInfo.ModTime()) {
 			// Destination is newer — skip
-			return destPath, "skipped (dest newer)", nil
+			return destPath, "skipped (dest newer)", true, nil
 		}
-		return destPath, "overwritten (source newer)", nil
+		return destPath, "overwritten (source newer)", false, nil
 
 	default:
-		return destPath, "overwritten", nil
+		return destPath, "overwritten", false, nil
 	}
 }
 

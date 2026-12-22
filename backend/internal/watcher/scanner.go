@@ -2,61 +2,61 @@ package watcher
 
 import (
 	"context"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"symlinks/internal/models"
 )
 
-// FileEntry represents a file discovered during a directory scan.
-type FileEntry struct {
-	Path    string
-	Size    int64
-	ModTime time.Time
-}
-
-// Scanner performs concurrent recursive directory scans and detects
-// files that appeared between scans (catching events fsnotify may drop).
+// Scanner periodically lists every file in the rules' source folders. It
+// catches whatever change notifications can't: files that were there before
+// the daemon started or the rule was added, notifications Windows dropped,
+// files that were in use, and files that had to reach a certain age.
 type Scanner struct {
-	dirs     []string
+	rules    func() []models.Rule
+	found    func(path string, info fs.FileInfo)
 	interval time.Duration
+	trigger  chan struct{}
 	logger   *log.Logger
-
-	mu       sync.Mutex
-	snapshot map[string]FileEntry // path → entry from last scan
 }
 
-// NewScanner creates a Scanner for the given directories with the
-// specified scan interval.
-func NewScanner(dirs []string, interval time.Duration, logger *log.Logger) *Scanner {
+// NewScanner creates a Scanner. found is called for every file on every
+// scan, possibly from several goroutines at once.
+func NewScanner(rules func() []models.Rule, found func(path string, info fs.FileInfo), interval time.Duration, logger *log.Logger) *Scanner {
 	return &Scanner{
-		dirs:     dirs,
+		rules:    rules,
+		found:    found,
 		interval: interval,
+		trigger:  make(chan struct{}, 1),
 		logger:   logger,
-		snapshot: make(map[string]FileEntry),
 	}
 }
 
-// Run performs periodic scans until ctx is cancelled. On each scan,
-// it compares the current filesystem state against the previous snapshot.
-// New files (not seen in the previous snapshot) are sent to the found channel.
-func (s *Scanner) Run(ctx context.Context, found chan<- FileEntry) {
-	// Initial scan to build baseline snapshot
-	s.logger.Println("scanner: building initial snapshot...")
-	current := s.scanAll(ctx)
-	s.mu.Lock()
-	s.snapshot = current
-	s.mu.Unlock()
-	s.logger.Printf("scanner: initial snapshot has %d files", len(current))
+// Trigger requests a scan now instead of at the next interval.
+func (s *Scanner) Trigger() {
+	select {
+	case s.trigger <- struct{}{}:
+	default: // one is already waiting
+	}
+}
 
+// Run scans immediately and then at every interval or Trigger until ctx is
+// cancelled.
+func (s *Scanner) Run(ctx context.Context) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
 	for {
+		s.scanAll(ctx)
+
 		select {
 		case <-ticker.C:
-			s.scan(ctx, found)
+		case <-s.trigger:
 		case <-ctx.Done():
 			s.logger.Println("scanner: stopped")
 			return
@@ -64,66 +64,48 @@ func (s *Scanner) Run(ctx context.Context, found chan<- FileEntry) {
 	}
 }
 
-// scan performs one scan cycle, comparing against the previous snapshot.
-func (s *Scanner) scan(ctx context.Context, found chan<- FileEntry) {
-	current := s.scanAll(ctx)
-
-	s.mu.Lock()
-	prev := s.snapshot
-	s.snapshot = current
-	s.mu.Unlock()
-
-	// Find new files: in current but not in previous
-	newCount := 0
-	for path, entry := range current {
-		if _, existed := prev[path]; !existed {
-			newCount++
-			select {
-			case found <- entry:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-
-	if newCount > 0 {
-		s.logger.Printf("scanner: found %d new file(s) missed by fsnotify", newCount)
-	}
-}
-
-// scanAll concurrently walks all directories and returns a map of all files.
-func (s *Scanner) scanAll(ctx context.Context) map[string]FileEntry {
-	result := make(map[string]FileEntry)
-	var mu sync.Mutex
+// scanAll concurrently lists all source folders. A folder is walked with its
+// subfolders if any of its rules is recursive.
+func (s *Scanner) scanAll(ctx context.Context) {
 	var wg sync.WaitGroup
-
-	for _, dir := range s.dirs {
+	for _, folder := range sourceFolders(s.rules()) {
 		wg.Add(1)
-		go func(d string) {
+		go func() {
 			defer wg.Done()
-			entries := s.walkDir(ctx, d)
-			mu.Lock()
-			for path, entry := range entries {
-				result[path] = entry
-			}
-			mu.Unlock()
-		}(dir)
+			s.walkDir(ctx, folder.path, folder.recursive)
+		}()
 	}
-
 	wg.Wait()
-	return result
 }
 
-// walkDir recursively walks a directory and returns all file entries.
-func (s *Scanner) walkDir(ctx context.Context, root string) map[string]FileEntry {
-	entries := make(map[string]FileEntry)
+type sourceFolder struct {
+	path      string
+	recursive bool // at least one rule on it is
+}
 
+// sourceFolders returns each distinct source folder once. The watcher and
+// the scanner both use it, so that they agree on how a file's path is spelled.
+func sourceFolders(ruleList []models.Rule) map[string]sourceFolder {
+	folders := make(map[string]sourceFolder)
+	for _, rule := range ruleList {
+		path := filepath.Clean(rule.Source)
+		key := strings.ToLower(path)
+		folder, found := folders[key]
+		if !found {
+			folder.path = path
+		}
+		folder.recursive = folder.recursive || rule.Recursive
+		folders[key] = folder
+	}
+	return folders
+}
+
+// walkDir reports every file in root.
+func (s *Scanner) walkDir(ctx context.Context, root string, recurse bool) {
 	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		// Check for cancellation
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return ctx.Err()
-		default:
 		}
 
 		if err != nil {
@@ -132,21 +114,15 @@ func (s *Scanner) walkDir(ctx context.Context, root string) map[string]FileEntry
 		}
 
 		if d.IsDir() {
+			if path != root && !recurse {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-
-		entries[path] = FileEntry{
-			Path:    path,
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
+		if info, err := d.Info(); err == nil {
+			s.found(path, info)
 		}
 		return nil
 	})
-
-	return entries
 }

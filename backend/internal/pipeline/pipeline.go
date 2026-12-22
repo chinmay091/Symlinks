@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"symlinks/internal/models"
+	"symlinks/internal/store"
 )
 
 // ResultHandler is called for each pipeline result. External systems
@@ -28,7 +29,8 @@ type Pipeline struct {
 
 // New creates a Pipeline that reads FileEvents from the input channel.
 // dryRun controls whether the executor actually performs file operations.
-func New(in <-chan models.FileEvent, dryRun bool, logger *log.Logger) *Pipeline {
+// ledger keeps files that stay in their source from being handled twice.
+func New(in <-chan models.FileEvent, dryRun bool, ledger *store.Ledger, logger *log.Logger) *Pipeline {
 	bufSize := 32
 
 	// Wrap input channel to inject dry-run flag
@@ -47,7 +49,7 @@ func New(in <-chan models.FileEvent, dryRun bool, logger *log.Logger) *Pipeline 
 
 	matcher := NewMatcher(wrappedIn, bufSize, logger)
 	transformer := NewTransformer(matcher.Out(), bufSize, logger)
-	executor := NewExecutor(transformer.Out(), bufSize, logger)
+	executor := NewExecutor(transformer.Out(), bufSize, ledger, logger)
 
 	return &Pipeline{
 		matcher:     matcher,

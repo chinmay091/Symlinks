@@ -3,6 +3,8 @@ package rules
 import (
 	"context"
 	"log"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -58,7 +60,9 @@ func (hr *HotReloader) Watch(ctx context.Context) {
 	}
 	defer watcher.Close()
 
-	if err := watcher.Add(hr.path); err != nil {
+	// Watch the folder, not the file: many editors save by replacing the
+	// file, which would end a watch on the file itself.
+	if err := watcher.Add(filepath.Dir(hr.path)); err != nil {
 		hr.logger.Printf("hot-reload: failed to watch '%s': %v", hr.path, err)
 		return
 	}
@@ -73,6 +77,9 @@ func (hr *HotReloader) Watch(ctx context.Context) {
 		case event, ok := <-watcher.Events:
 			if !ok {
 				return
+			}
+			if !strings.EqualFold(filepath.Base(event.Name), filepath.Base(hr.path)) {
+				continue
 			}
 			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
 				if debounceTimer != nil {

@@ -61,10 +61,11 @@ func (r *Rule) EffectiveExtensions() []string {
 	return r.AllowedExtensions
 }
 
-// EffectiveConflictPolicy returns the conflict policy, defaulting to overwrite.
+// EffectiveConflictPolicy returns the conflict policy, defaulting to rename
+// so that an existing file is never replaced unless the rule asks for it.
 func (r *Rule) EffectiveConflictPolicy() ConflictPolicy {
 	if r.OnConflict == "" {
-		return ConflictOverwrite
+		return ConflictRename
 	}
 	return r.OnConflict
 }
@@ -76,4 +77,39 @@ func (r *Rule) EffectiveActions() []ActionConfig {
 		return r.Actions
 	}
 	return []ActionConfig{{Type: ActionMove, Destination: r.Destination}}
+}
+
+// Has reports whether the rule performs the given action.
+func (r *Rule) Has(action ActionType) bool {
+	for _, a := range r.EffectiveActions() {
+		if a.Type == action {
+			return true
+		}
+	}
+	return false
+}
+
+// RemovesSource reports whether the rule takes the file out of its source
+// folder. Only a rule that does nothing but copy leaves it there.
+func (r *Rule) RemovesSource() bool {
+	return r.Has(ActionMove) || r.Has(ActionCompress) || !r.Has(ActionCopy)
+}
+
+// Destinations returns every folder the rule writes to, except the source
+// folder itself (where compress writes when it has no destination).
+func (r *Rule) Destinations() []string {
+	var dests []string
+	for _, a := range r.EffectiveActions() {
+		switch {
+		case a.Type == ActionRename:
+		case a.Destination != "":
+			dests = append(dests, a.Destination)
+		case a.Type != ActionCompress:
+			dests = append(dests, r.Destination)
+		}
+	}
+	if !r.Has(ActionMove) && !r.Has(ActionCopy) && !r.Has(ActionCompress) {
+		dests = append(dests, r.Destination) // a lone rename defaults to a move
+	}
+	return dests
 }
