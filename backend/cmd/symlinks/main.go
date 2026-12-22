@@ -4,16 +4,16 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
-	"sync"
 	"time"
 
 	"symlinks/internal/api"
 	"symlinks/internal/models"
+	"symlinks/internal/mover"
 	"symlinks/internal/notify"
 	"symlinks/internal/pipeline"
 	"symlinks/internal/rules"
@@ -78,7 +78,7 @@ func main() {
 	if service.IsWindowsService() {
 		logger.Println("detected Windows Service environment")
 		err := service.RunAsService(func(ctx context.Context) {
-			runDaemon(ctx, *dryRun, logger)
+			runDaemon(ctx, defaultConfig(*dryRun, logger), logger)
 		}, logger)
 		if err != nil {
 			logger.Fatalf("service failed: %v", err)
@@ -94,17 +94,37 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	runDaemon(ctx, *dryRun, logger)
+	runDaemon(ctx, defaultConfig(*dryRun, logger), logger)
+}
+
+// daemonConfig holds what differs between a real daemon and a test one.
+type daemonConfig struct {
+	baseDir      string // holds rules.json and symlinks.db
+	dryRun       bool
+	cooldown     time.Duration
+	scanInterval time.Duration
+	apiAddr      string
+	notifier     *notify.Notifier
+}
+
+func defaultConfig(dryRun bool, logger *log.Logger) daemonConfig {
+	return daemonConfig{
+		// Resolve paths relative to executable (important for service mode)
+		baseDir:      resolveBaseDir(),
+		dryRun:       dryRun,
+		cooldown:     debounceCooldown,
+		scanInterval: scanInterval,
+		apiAddr:      apiAddr,
+		notifier:     notify.New(notify.DefaultConfig(), logger),
+	}
 }
 
 // runDaemon is the core daemon logic shared between foreground and
 // service modes. It receives a context that is cancelled on shutdown
 // (either SIGINT for foreground, or SCM Stop for service mode).
-func runDaemon(ctx context.Context, dryRun bool, logger *log.Logger) {
-	// Resolve paths relative to executable (important for service mode)
-	baseDir := resolveBaseDir()
-	rulesPath := filepath.Join(baseDir, rulesFile)
-	dbPath := filepath.Join(baseDir, dbFile)
+func runDaemon(ctx context.Context, cfg daemonConfig, logger *log.Logger) {
+	rulesPath := filepath.Join(cfg.baseDir, rulesFile)
+	dbPath := filepath.Join(cfg.baseDir, dbFile)
 
 	// --- Rules ---
 	hotReloader, err := rules.NewHotReloader(rulesPath, logger)
@@ -125,42 +145,43 @@ func runDaemon(ctx context.Context, dryRun bool, logger *log.Logger) {
 		logger.Printf("event store opened: %s", dbPath)
 	}
 
-	// --- Desktop Notifier ---
-	desktopNotifier := notify.New(notify.DefaultConfig(), logger)
+	// Finish or undo copies that a crash interrupted
+	ledger := store.NewLedger(eventStore)
+	if !cfg.dryRun {
+		mover.Recover(ledger, logger)
+	}
 
 	// --- Filesystem Watcher ---
-	w, err := watcher.New(ruleList, debounceCooldown, eventBufferSize, logger)
+	w, err := watcher.New(ruleList, cfg.cooldown, eventBufferSize, logger)
 	if err != nil {
 		logger.Fatalf("failed to create watcher: %v", err)
 	}
+	w.Ignore = ownFiles(rulesPath, dbPath)
+
+	// --- Scanner ---
+	// Finds files the watcher can't: already there, missed, in use, too new
+	scanner := watcher.NewScanner(hotReloader.Rules, func(path string, info fs.FileInfo) {
+		rule, _, ok := rules.Match(path, info, hotReloader.Rules())
+		if ok && !ledger.Handled(path, rule, info) {
+			w.Submit(path)
+		}
+	}, cfg.scanInterval, logger)
+	w.OnMissed = scanner.Trigger
 
 	// Wire hot-reload
 	hotReloader.OnReload = func(newRules, oldRules []models.Rule) {
+		ledger.Forget()
 		w.UpdateRules(newRules)
-		desktopNotifier.NotifyReload(len(newRules))
+		cfg.notifier.NotifyReload(len(newRules))
 	}
-	go hotReloader.Watch(ctx)
 
 	// --- Event Pipeline ---
-	go w.Start(ctx)
-
-	var producersWG sync.WaitGroup
-
-	mergedEvents := make(chan models.FileEvent, eventBufferSize)
-	producersWG.Add(1)
-	go func() {
-		defer producersWG.Done()
-		for event := range w.Events() {
-			mergedEvents <- event
-		}
-	}()
-
-	pipe := pipeline.New(mergedEvents, dryRun, logger)
+	pipe := pipeline.New(w.Events(), cfg.dryRun, ledger, logger)
 
 	// Register result handlers
 	// 1. API server metrics + event history
 	stats := &api.Stats{StartTime: time.Now()}
-	apiServer := api.NewServer(apiAddr, stats, hotReloader.Rules, eventStore, logger)
+	apiServer := api.NewServer(cfg.apiAddr, stats, hotReloader.Rules, eventStore, logger)
 	pipe.OnResult(apiServer.RecordResult)
 
 	// 2. SQLite persistence
@@ -173,50 +194,20 @@ func runDaemon(ctx context.Context, dryRun bool, logger *log.Logger) {
 	}
 
 	// 3. Desktop notifications
-	pipe.OnResult(desktopNotifier.NotifyResult)
+	pipe.OnResult(cfg.notifier.NotifyResult)
 
 	pipe.Start(ctx)
+	go hotReloader.Watch(ctx)
+	go w.Start(ctx)
+	go scanner.Run(ctx)
 
 	// --- HTTP API ---
 	apiServer.Start()
 
-	// --- Self-Healing Scanner ---
-	scanDirs := make([]string, 0, len(ruleList))
-	for _, r := range ruleList {
-		scanDirs = append(scanDirs, r.Source)
-	}
-	scanner := watcher.NewScanner(scanDirs, scanInterval, logger)
-	go func() {
-		found := make(chan watcher.FileEntry, eventBufferSize)
-		producersWG.Add(1)
-		go func() {
-			defer producersWG.Done()
-			for entry := range found {
-				rule, matched := matchEntryToRule(entry.Path, hotReloader.Rules())
-				if !matched {
-					continue
-				}
-				fileName := filepath.Base(entry.Path)
-				logger.Printf("HEAL: re-injecting '%s' (missed by fsnotify)", fileName)
-				mergedEvents <- models.FileEvent{
-					SourcePath:  entry.Path,
-					DestPath:    filepath.Join(rule.Destination, fileName),
-					FileName:    fileName,
-					Rule:        rule,
-					Timestamp:   time.Now(),
-					FileSize:    entry.Size,
-					FileModTime: entry.ModTime,
-					DryRun:      dryRun,
-				}
-			}
-		}()
-		scanner.Run(ctx, found)
-	}()
-
 	// --- Ready ---
-	logger.Printf("daemon started (API: http://%s)", apiAddr)
+	logger.Printf("daemon started (API: http://%s)", cfg.apiAddr)
 	logger.Println("press Ctrl+C to stop")
-	desktopNotifier.NotifyServiceEvent("Symlinks daemon started")
+	cfg.notifier.NotifyServiceEvent("Symlinks daemon started")
 
 	// Block until shutdown
 	<-ctx.Done()
@@ -227,16 +218,13 @@ func runDaemon(ctx context.Context, dryRun bool, logger *log.Logger) {
 	defer shutdownCancel()
 	apiServer.Shutdown(shutdownCtx)
 
-	// Wait for event producers to finish, then safely close channel
-	producersWG.Wait()
-	close(mergedEvents)
-
-	// Drain pipeline
+	// Drain pipeline. The watcher closes its events channel on ctx.Done,
+	// which ends each stage in turn.
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer drainCancel()
 	pipe.Drain(drainCtx)
 
-	desktopNotifier.NotifyServiceEvent("Symlinks daemon stopped")
+	cfg.notifier.NotifyServiceEvent("Symlinks daemon stopped")
 	logger.Println("shutdown complete")
 }
 
@@ -258,31 +246,14 @@ func resolveBaseDir() string {
 	return "."
 }
 
-// matchEntryToRule finds the first rule matching a file path.
-func matchEntryToRule(path string, ruleList []models.Rule) (models.Rule, bool) {
-	cleanPath := filepath.Clean(path)
-	for _, rule := range ruleList {
-		cleanSource := filepath.Clean(rule.Source)
-		if !strings.HasPrefix(cleanPath, cleanSource) {
-			continue
-		}
-		exts := rule.EffectiveExtensions()
-		if len(exts) > 0 {
-			ext := strings.ToLower(filepath.Ext(path))
-			found := false
-			for _, aext := range exts {
-				if ext == strings.ToLower(aext) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		return rule, true
+// ownFiles lists the files the daemon itself needs. They may well sit in a
+// source folder, if someone runs symlinks.exe from Downloads.
+func ownFiles(rulesPath, dbPath string) []string {
+	files := []string{rulesPath, dbPath, dbPath + "-wal", dbPath + "-shm"}
+	if exe, err := os.Executable(); err == nil {
+		files = append(files, exe)
 	}
-	return models.Rule{}, false
+	return files
 }
 
 func printUsage() {

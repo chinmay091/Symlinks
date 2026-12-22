@@ -2,30 +2,52 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 
 	"symlinks/internal/models"
+	"symlinks/internal/rules"
 )
 
-// Watcher monitors directories for filesystem events and dispatches
-// matching file events to a processing channel.
+// Watcher decides which files are ready to be processed and dispatches them
+// to a processing channel. It hears about files from filesystem events and
+// from Submit; both wait out the same cooldown.
 type Watcher struct {
 	fsw       *fsnotify.Watcher
 	debouncer *Debouncer
-	rules     []models.Rule
 	events    chan models.FileEvent
+	done      chan struct{} // closed on shutdown, releases blocked sends
 	logger    *log.Logger
+
+	rules atomic.Pointer[[]models.Rule]
+
+	// watchMu guards watched and calls to fsw.Add. Those wait for fsnotify,
+	// which in turn waits for Start's loop to take its events, so the loop
+	// must never wait for watchMu itself.
+	watchMu sync.Mutex
+	watched map[string]bool // by lower-case path
+
+	// Ignore lists files that must never be touched, whatever the rules say.
+	// Must be set before Start.
+	Ignore []string
+
+	// OnMissed is called when files may have arrived unnoticed: watches were
+	// only just set up, or Windows dropped notifications. Must be set before
+	// Start.
+	OnMissed func()
 }
 
 // New creates a Watcher that monitors source directories defined in rules.
 // Events for matching files are sent to the returned channel.
-func New(rules []models.Rule, cooldown time.Duration, bufferSize int, logger *log.Logger) (*Watcher, error) {
+func New(ruleList []models.Rule, cooldown time.Duration, bufferSize int, logger *log.Logger) (*Watcher, error) {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
@@ -35,13 +57,17 @@ func New(rules []models.Rule, cooldown time.Duration, bufferSize int, logger *lo
 		logger = log.Default()
 	}
 
-	return &Watcher{
+	w := &Watcher{
 		fsw:       fsw,
 		debouncer: NewDebouncer(cooldown),
-		rules:     rules,
+		watched:   make(map[string]bool),
 		events:    make(chan models.FileEvent, bufferSize),
+		done:      make(chan struct{}),
 		logger:    logger,
-	}, nil
+		OnMissed:  func() {},
+	}
+	w.rules.Store(&ruleList)
+	return w, nil
 }
 
 // Events returns the read-only channel of matched file events.
@@ -50,33 +76,63 @@ func (w *Watcher) Events() <-chan models.FileEvent {
 }
 
 // UpdateRules replaces the active rule set and updates watched directories.
-// Called by the hot-reloader when rules.json changes.
+// Called by the hot-reloader when rules.json changes. Folders that are already
+// watched are left alone, so none of their events are lost.
 func (w *Watcher) UpdateRules(newRules []models.Rule) {
-	// Remove watches for old rules
-	for _, rule := range w.rules {
-		w.fsw.Remove(rule.Source)
-	}
-
-	w.rules = newRules
-
-	// Add watches for new rules
-	for _, rule := range newRules {
-		w.addWatch(rule)
-	}
+	w.rules.Store(&newRules)
+	w.updateWatches()
 }
 
-// Start begins watching for filesystem events. It blocks until ctx
-// is cancelled. On cancellation, it drains any pending debounced
-// events and closes the events channel.
-func (w *Watcher) Start(ctx context.Context) {
-	// Register source directories with fsnotify
-	for _, rule := range w.rules {
-		w.addWatch(rule)
+// updateWatches watches every folder the rules need. Folders that no rule
+// needs any more stay watched until the daemon restarts, and their events are
+// ignored: when events are pending, fsnotify's Remove can close a handle
+// twice on Windows, which may by then belong to a file being copied.
+func (w *Watcher) updateWatches() {
+	w.watchMu.Lock()
+	defer w.watchMu.Unlock()
+
+	for _, folder := range sourceFolders(*w.rules.Load()) {
+		w.watch(folder.path)
+
+		// If recursive, walk subdirectories and add them too
+		if folder.recursive {
+			filepath.WalkDir(folder.path, func(path string, d os.DirEntry, err error) error {
+				if err == nil && d.IsDir() {
+					w.watch(path)
+				}
+				return nil
+			})
+		}
 	}
 
+	w.OnMissed()
+}
+
+// watch adds one directory to fsnotify unless it is there already. Needs
+// watchMu.
+func (w *Watcher) watch(path string) {
+	key := strings.ToLower(path)
+	if w.watched[key] {
+		return
+	}
+	if err := w.fsw.Add(path); err != nil {
+		w.logger.Printf("ERROR: failed to watch '%s': %v", path, err)
+		return
+	}
+	w.watched[key] = true
+	w.logger.Printf("watching directory: '%s'", path)
+}
+
+// Start begins watching for filesystem events. It blocks until ctx is
+// cancelled, then closes the events channel. Files still waiting out their
+// cooldown are left for the scan at the next start.
+func (w *Watcher) Start(ctx context.Context) {
+	go w.updateWatches()
+
 	defer func() {
+		close(w.done)
 		w.debouncer.CancelAll()
-		close(w.events)
+		close(w.events) // nothing can send any more
 		w.fsw.Close()
 		w.logger.Println("watcher stopped")
 	}()
@@ -87,104 +143,107 @@ func (w *Watcher) Start(ctx context.Context) {
 			if !ok {
 				return
 			}
-			if event.Has(fsnotify.Create) || event.Has(fsnotify.Write) || event.Has(fsnotify.Rename) {
-				// If a new directory was created inside a recursive watch,
-				// add it to the watcher
-				if event.Has(fsnotify.Create) {
-					if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
-						w.fsw.Add(event.Name)
-						w.logger.Printf("watching new subdirectory: '%s'", event.Name)
-						continue
-					}
+			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+				go w.forget(event.Name)
+			}
+			if event.Has(fsnotify.Create) {
+				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
+					go w.addSubdirectory(event.Name)
+					continue
 				}
-				w.handleEvent(event)
+			}
+			if event.Has(fsnotify.Create) || event.Has(fsnotify.Write) {
+				w.handle(event.Name)
 			}
 		case err, ok := <-w.fsw.Errors:
 			if !ok {
 				return
 			}
 			w.logger.Printf("ERROR: fsnotify: %v", err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.OnMissed()
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// addWatch adds a directory (and its subdirectories if recursive) to fsnotify.
-func (w *Watcher) addWatch(rule models.Rule) {
-	if err := w.fsw.Add(rule.Source); err != nil {
-		w.logger.Printf("ERROR: failed to watch '%s': %v", rule.Source, err)
-	} else {
-		w.logger.Printf("watching directory: '%s'", rule.Source)
-	}
-
-	// If recursive, walk subdirectories and add them too
-	if rule.Recursive {
-		filepath.WalkDir(rule.Source, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() && path != rule.Source {
-				if err := w.fsw.Add(path); err != nil {
-					w.logger.Printf("ERROR: failed to watch subdir '%s': %v", path, err)
-				} else {
-					w.logger.Printf("watching subdirectory: '%s'", path)
-				}
-			}
-			return nil
-		})
-	}
+// forget notes that a path is gone. If it was a watched directory, fsnotify
+// has dropped it already.
+func (w *Watcher) forget(path string) {
+	w.watchMu.Lock()
+	defer w.watchMu.Unlock()
+	delete(w.watched, strings.ToLower(path))
 }
 
-// handleEvent checks if the event matches a rule and debounces it.
-func (w *Watcher) handleEvent(event fsnotify.Event) {
-	rule, matched := w.matchRule(event.Name)
-	if !matched {
+// addSubdirectory watches a directory created inside a recursive rule's
+// source, along with anything that was put in it before the watch began.
+func (w *Watcher) addSubdirectory(dir string) {
+	if !rules.InRecursiveSource(dir, *w.rules.Load()) {
 		return
 	}
-
-	fileName := filepath.Base(event.Name)
-	destPath := filepath.Join(rule.Destination, fileName)
-
-	w.debouncer.Debounce(event.Name, func() {
-		w.logger.Printf("event: '%s' matched rule (-> '%s')", event.Name, rule.Destination)
-		w.events <- models.FileEvent{
-			SourcePath: event.Name,
-			DestPath:   destPath,
-			FileName:   fileName,
-			Rule:       rule,
-			Timestamp:  time.Now(),
+	filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
 		}
+		if d.IsDir() {
+			w.watchMu.Lock()
+			w.watch(path) // before WalkDir lists it, so nothing slips between
+			w.watchMu.Unlock()
+		} else {
+			w.handle(path)
+		}
+		return nil
 	})
 }
 
-// matchRule finds the first rule whose source directory contains the
-// given path and whose extension filter (if any) matches.
-func (w *Watcher) matchRule(path string) (models.Rule, bool) {
-	cleanPath := filepath.Clean(path)
-
-	for _, rule := range w.rules {
-		cleanSource := filepath.Clean(rule.Source)
-		if !strings.HasPrefix(cleanPath, cleanSource) {
-			continue
-		}
-
-		// Extension check using backward-compatible method
-		exts := rule.EffectiveExtensions()
-		if len(exts) > 0 {
-			ext := strings.ToLower(filepath.Ext(path))
-			allowed := false
-			for _, aext := range exts {
-				if ext == strings.ToLower(aext) {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				continue
-			}
-		}
-		return rule, true
+// Submit offers a file found by other means than a filesystem event. Files
+// that are already waiting out their cooldown are left to it.
+func (w *Watcher) Submit(path string) {
+	if !w.debouncer.Pending(path) {
+		w.handle(path)
 	}
-	return models.Rule{}, false
+}
+
+// handle debounces a file if a rule covers it.
+func (w *Watcher) handle(path string) {
+	for _, ignored := range w.Ignore {
+		if strings.EqualFold(path, ignored) {
+			return
+		}
+	}
+	if rules.Covered(path, *w.rules.Load()) {
+		w.debouncer.Debounce(path, func() { w.dispatch(path) })
+	}
+}
+
+// dispatch sends a file that has settled down the pipeline. The rule is
+// picked here, so that it's the one that applies now to the finished file.
+func (w *Watcher) dispatch(path string) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return // gone already
+	}
+	rule, reason, ok := rules.Match(path, info, *w.rules.Load())
+	if !ok {
+		if reason != "" {
+			w.logger.Printf("event: skip '%s': %s", path, reason)
+		}
+		return
+	}
+
+	w.logger.Printf("event: '%s' matched rule (-> '%s')", path, rule.Destination)
+	fileName := filepath.Base(path)
+	event := models.FileEvent{
+		SourcePath: path,
+		DestPath:   filepath.Join(rule.Destination, fileName),
+		FileName:   fileName,
+		Rule:       rule,
+		Timestamp:  time.Now(),
+	}
+	select {
+	case w.events <- event:
+	case <-w.done:
+	}
 }

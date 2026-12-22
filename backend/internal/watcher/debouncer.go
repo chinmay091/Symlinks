@@ -13,6 +13,8 @@ type Debouncer struct {
 	mu       sync.Mutex
 	timers   map[string]*time.Timer
 	cooldown time.Duration
+	closed   bool
+	running  sync.WaitGroup
 }
 
 // NewDebouncer creates a Debouncer with the given cooldown duration.
@@ -31,17 +33,36 @@ func (d *Debouncer) Debounce(key string, fn func()) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if timer, found := d.timers[key]; found {
-		timer.Reset(d.cooldown)
+	if d.closed {
 		return
 	}
+	if timer, found := d.timers[key]; found {
+		timer.Stop()
+	}
 
-	d.timers[key] = time.AfterFunc(d.cooldown, func() {
-		fn()
+	var timer *time.Timer
+	timer = time.AfterFunc(d.cooldown, func() {
 		d.mu.Lock()
+		if d.timers[key] != timer { // reset or cancelled as it fired
+			d.mu.Unlock()
+			return
+		}
 		delete(d.timers, key)
+		d.running.Add(1)
 		d.mu.Unlock()
+
+		defer d.running.Done()
+		fn()
 	})
+	d.timers[key] = timer
+}
+
+// Pending reports whether a callback for key is waiting for its cooldown.
+func (d *Debouncer) Pending(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, found := d.timers[key]
+	return found
 }
 
 // Cancel cancels the pending timer for the given key, if any.
@@ -55,13 +76,16 @@ func (d *Debouncer) Cancel(key string) {
 	}
 }
 
-// CancelAll cancels all pending timers. Used during shutdown.
+// CancelAll cancels all pending timers and waits for callbacks that are
+// already running. Nothing fires after it returns. Used during shutdown.
 func (d *Debouncer) CancelAll() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-
+	d.closed = true
 	for key, timer := range d.timers {
 		timer.Stop()
 		delete(d.timers, key)
 	}
+	d.mu.Unlock()
+
+	d.running.Wait()
 }

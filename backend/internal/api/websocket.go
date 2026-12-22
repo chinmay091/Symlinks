@@ -15,9 +15,9 @@ import (
 // pipeline results in real time. Each connected client receives
 // events as JSON objects.
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // allow connections from any origin (dev convenience)
-	})
+	// The default options only accept pages served from this same address.
+	// Otherwise any website open in the browser could read the file feed.
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		s.logger.Printf("websocket accept error: %v", err)
 		return

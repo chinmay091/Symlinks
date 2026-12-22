@@ -9,7 +9,7 @@ The entire application compiles into a single, zero-dependency executable (`syml
 - **Rich Rule Engine**: Route files based on extensions, glob patterns, regex, minimum/maximum size, or file age.
 - **Concurrent Processing Pipeline**: A 4-stage channel-based architecture (Match → Transform → Execute → Notify) ensures maximum throughput.
 - **Cross-Filesystem Integrity**: Fast-path atomic renaming on the same filesystem, with a fallback to `copy + SHA-256 verify + delete` for cross-drive moves.
-- **Conflict Resolution**: Define how to handle destination collisions (`rename` to auto-suffix, `overwrite`, `skip`, or `keep_newest`).
+- **Conflict Resolution**: Define how to handle destination collisions (`rename` to auto-suffix, which is the default, `overwrite`, `skip`, or `keep_newest`).
 - **Windows Service Integration**: Natively runs as a background Windows Service (`install`, `start`, `stop`, `status`).
 - **Embedded Web Dashboard**: View real-time daemon metrics, active rules, and a live WebSocket event feed on a beautiful dark-mode UI served directly from the Go binary.
 - **SQLite Audit Log**: Persistent, queryable history of all file operations powered by a pure-Go SQLite driver (no CGO required).
@@ -32,7 +32,7 @@ The entire application compiles into a single, zero-dependency executable (`syml
 │  │ status  │    │    └─ debounce     │  t  a  e          │  I  L   │     │
 │  │ --dry-  │    │                    │  c  n  c          │     i   │     │
 │  │  run    │    │  Scanner ──heal──▶ │  h  s  u          │  W  t   │     │
-│  │         │    │    └─ tree diff    │     f  t          │  S  e   │     │
+│  │         │    │    └─ full scan    │     f  t          │  S  e   │     │
 │  └─────────┘    │                    │     o  o          │         │     │
 │                 │  Hot Reload ──────▶│     r  r          │  🔔     │     │
 │                 │    └─ atomic.Ptr   │     m              │  toast  │     │
@@ -49,7 +49,7 @@ The entire application compiles into a single, zero-dependency executable (`syml
 
 ### 1. Build the Binary
 
-You need Go 1.21+ installed on a Windows machine.
+You need Go 1.25+ installed on a Windows machine.
 
 ```powershell
 cd backend
@@ -84,6 +84,18 @@ Example configuration:
   }
 ]
 ```
+
+Which files a rule picks up:
+
+- Files that are **already in** the source folder are organized too, when the daemon starts and when you add a rule. Use `--dry-run` first to see what would move.
+- The first rule that matches a file wins. Subfolders are only included with `"recursive": true`.
+- Files that another program is still using are left alone and tried again every 30 seconds.
+- Files that already are in a rule's destination folder stay there, even if that folder is inside the source.
+- `copy` rules copy each version of a file once, and remember that across restarts.
+- A file that fails (for example because the destination drive is missing) is reported once, and tried again when it changes, when `rules.json` changes, or after a restart.
+- Windows system files and the daemon's own files are never touched.
+
+Rules with a misspelled `on_conflict`, no source or no destination are rejected: the daemon won't start with them, and a running daemon keeps its previous rules.
 
 ### 3. Run the Daemon
 
@@ -136,3 +148,12 @@ The HTTP API is available on port `8384`.
 - `GET /api/events` — Recent operations (in-memory ring buffer)
 - `GET /api/events/history` — Query the SQLite persistent audit log (supports `?limit=`, `?status=`)
 - `WS /api/ws` — Real-time WebSocket event feed
+
+## Tests
+
+```powershell
+cd backend
+go test ./...
+```
+
+CI runs them with the race detector (`go test -race ./...`), which needs a C compiler such as MinGW-w64.

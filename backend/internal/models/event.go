@@ -16,6 +16,19 @@ type FileEvent struct {
 	DryRun      bool      // if true, executor logs but doesn't act
 }
 
+// TempSuffix marks a file that is still being written to a destination.
+// Rules never match it.
+const TempSuffix = ".symlinks-tmp"
+
+// PendingOp is a copy that has started but not finished. It is journaled so
+// that a restart can finish or undo it.
+type PendingOp struct {
+	Source string
+	Dest   string
+	Temp   string
+	Move   bool // the source is deleted once the copy is verified
+}
+
 // Result tracks the outcome of processing a FileEvent.
 type Result struct {
 	Event       FileEvent

@@ -2,6 +2,9 @@
 # Ignore the compiled executable binary
 /backend/backend
 /backend/backend.exe
+/backend/symlinks.exe
+# Ignore the audit log database it creates
+/backend/symlinks.db*
 
 # Node.js / Vite / Electron UI
 # Ignore dependencies, build/package output, and cache directories

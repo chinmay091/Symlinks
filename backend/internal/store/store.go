@@ -27,6 +27,10 @@ func Open(dbPath string, logger *log.Logger) (*EventStore, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
+	// The executor and the result handler both write. SQLite allows one
+	// writer at a time, so share a connection instead of failing as "busy".
+	db.SetMaxOpenConns(1)
+
 	// Enable WAL mode for concurrent read/write performance
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
@@ -208,6 +212,19 @@ func createSchema(db *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
 		CREATE INDEX IF NOT EXISTS idx_events_status    ON events(status);
 		CREATE INDEX IF NOT EXISTS idx_events_file_name ON events(file_name);
+
+		CREATE TABLE IF NOT EXISTS pending_ops (
+			source_path TEXT PRIMARY KEY,
+			dest_path   TEXT    NOT NULL,
+			temp_path   TEXT    NOT NULL,
+			move        INTEGER NOT NULL
+		);
+
+		CREATE TABLE IF NOT EXISTS copied (
+			key      TEXT    PRIMARY KEY,
+			size     INTEGER NOT NULL,
+			mod_time INTEGER NOT NULL
+		);
 	`)
 	return err
 }
